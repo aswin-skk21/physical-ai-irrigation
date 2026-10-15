@@ -1,67 +1,68 @@
-# Physical AI Irrigation Research
+# AquaCrop Irrigation Decision Research
 
-An irrigation decision agent trained using simulations from **AquaCrop-OSPy**. The objective is to maximize crop yield. AquaCrop provides the soil–crop–water simulation; this project will provide scenario setup, irrigation controllers, data collection, and agent evaluation.
+A research scaffold for studying whether a tool-using language model can make useful irrigation decisions at a justifiable cost. AquaCrop-OSPy simulates crop and soil responses. A conventional Management Allowed Depletion (MAD) controller is the baseline. The LLM training data uses pairwise action preferences from AquaCrop counterfactual rollouts; it does not imitate the old threshold controller.
 
-## Current status
+## Current research design
 
-The repository currently contains Python scaffolding only. AquaCrop integration, simulation runs, dataset generation, and agent training are not implemented. The existing soil bucket and crop-physics stubs reflect an earlier learning plan; AquaCrop replaces those proposed custom physics components.
+At a decision state, test feasible first-day irrigation amounts under AquaCrop. After each candidate action, continue the season with the same MAD controller and compare final dry yield. The preferred action is the one with the best simulated yield under the shared water budget; lower seasonal irrigation breaks exact yield ties. Repeating this at states encountered under MAD produces prompt/chosen/rejected examples for Direct Preference Optimization (DPO).
 
-## Simulation inputs
+The MAD rule triggers when root-zone depletion reaches a specified fraction of total available water (TAW), then applies water to refill the depletion, within daily and seasonal limits. The current default is 50% MAD. This is a study setting, not a universally optimal agronomic threshold; justify or calibrate it for the crop and soil used.
 
-- Daily weather data: minimum and maximum temperature, precipitation, and reference evapotranspiration.
-- Soil profile and hydraulic properties.
-- Crop parameters and planting date.
-- Simulation start and end dates.
-- Initial soil water content.
-- Irrigation management: a schedule or decisions supplied by a controller. This is the input the future AI agent will control.
+## Important limitation of the generated labels
 
-Use ISO dates (`YYYY-MM-DD`) in project datasets and convert them as required by the simulator.
+The current offline teacher scores actions using the **realized weather for the rest of that historical season**. That is perfect future knowledge. It is an oracle-style counterfactual benchmark, not an operational forecast, and the LLM prompts omit future realized weather. A model trained on one season cannot reliably learn a general weather-to-irrigation policy from these labels. The generated files are a pipeline demonstration. For defensible training, collect many independent years/locations and replace oracle future weather with archived forecasts or a documented ensemble of plausible future weather scenarios. Keep test years out of training and tuning.
 
-## Outputs in scope: crop growth and yield
+## Generate preference data
 
-We will retain relevant daily crop growth results and seasonal yield summaries. Exact available columns must be checked against the installed AquaCrop-OSPy version.
+From this directory, after installing AquaCrop dependencies:
 
-| Result | Purpose |
-| --- | --- |
-| Daily biomass | Track crop growth during the season. |
-| Daily canopy cover | Track canopy development; preserve the simulator's units. |
-| Harvest index, when available | Describe the relationship between harvested yield and biomass; explicitly distinguish fractions from percentages. |
-| Final dry yield (tonne/ha) | Primary seasonal outcome for training-data selection and evaluation. |
-| Final biomass | Record end-of-season biomass from crop-growth output, aligned to harvest. |
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-aquacrop.txt
+.venv/bin/python -m scripts.generate_historical \
+  --latitude 40.11 --longitude -88.24 \
+  --years 2026 --planting 05-01 --end 10-01 \
+  --water-budget-mm 200 --mad-fraction 0.5 \
+  --output data/irrigation-preferences-2026
+```
 
-The upstream implementation separates daily results into `crop_growth`, `water_storage`, and `water_flux`; it does not define one combined `daily` output. Its seasonal `final_stats` includes `Dry yield (tonne/ha)`, `Fresh yield (tonne/ha)`, and `Yield potential (tonne/ha)`. Biomass and harvest index should not be assumed to be columns in `final_stats`. Prefer public result accessors where available and verify schemas before exporting.
+The example location is near Urbana, Illinois. Weather comes from Open-Meteo's ERA5 archive: gridded reanalysis, not a particular station's observations. The crop is maize; soil uses AquaCrop's SandyLoam preset; initial moisture is 70% by assumption. All irrigation comparisons within a season share those inputs. Generated files are ignored by Git.
 
-Water-flux and stress outputs are outside the initial reporting scope. The future irrigation agent still needs decision-time soil and weather observations; those inputs are distinct from the growth/yield outcomes retained for reporting.
+For each year, the output includes:
 
-## Workflow
+- `inputs/weather.csv`, `source.json`, and `provenance.json`: input series, raw API response, and source/coordinate/unit metadata.
+- `teacher/preferences.jsonl`: DPO records with `prompt`, `chosen`, and `rejected` fields. Each record compares the best action from the candidate set with one alternative at a MAD-visited state.
+- `teacher/planner_traces.jsonl`: full candidate yields and irrigation totals used to make those preferences.
+- `teacher/mad_reference.csv`: season outcome for the MAD controller.
+- `teacher/manifest.json`: thresholds, budgets, counts, and methodological limitations.
+- Top-level `training_preferences.jsonl` and `dataset_manifest.json`: aggregated training records and provenance summary.
 
-1. Configure weather, soil, crop, dates, initial water, and irrigation management.
-2. Run growing seasons in AquaCrop with baseline irrigation strategies or candidate schedules.
-3. Save relevant crop growth and final yield outcomes alongside scenario identifiers, decision-time observations, and irrigation actions.
-4. Build training demonstrations from selected strategies. AquaCrop supplies consequences; a controller or search procedure supplies action labels.
-5. Export training data to a separate NVIDIA GPU machine for local LLM fine-tuning using LoRA/QLoRA.
-6. Connect the trained LLM to a daily observation–decision–simulation loop.
-7. Evaluate on held-out seasons against baseline controllers, using final dry yield as the primary outcome.
+The action set is 0, then 5 mm increments through the daily irrigation limit, including the limit itself. The default seasonal water budget is 200 mm. These are experimental settings and must be justified for the chosen scenario. Every candidate is evaluated from the same preceding MAD action sequence, then the same MAD continuation rule. Thus comparisons are paired within the simulator, but labels inherit that continuation policy and weather-model assumptions.
 
-Split data by complete scenarios/seasons before constructing daily examples. Future realized weather and final yield must not appear in decision-time observations. Supervised fine-tuning on baseline actions teaches imitation; improving beyond the baseline requires stronger demonstrations or a further optimization method.
+## Fine-tuning plan
 
-## Project structure
+`training_preferences.jsonl` is a preference dataset, not chat-style imitation data. On the separate GPU machine, use a compatible Hugging Face TRL DPO setup with LoRA/QLoRA: the prompt is the observed state, `chosen` is the preferred irrigation JSON, and `rejected` is an alternative action. Adapt the JSON action format to the selected model's chat template and validate that the loader preserves the prompt/chosen/rejected pairing. No model training runs in this repository yet.
 
-- `irrigation_sim/config.py`: existing parameter stubs; future scenario configuration.
-- `irrigation_sim/env.py`: planned interface around AquaCrop for daily interaction.
-- `irrigation_sim/weather.py`: placeholder for weather input preparation.
-- `irrigation_sim/soil.py`, `crop.py`: legacy custom-model learning stubs.
-- `irrigation_sim/agents/baseline.py`: planned demonstration and comparison controller.
-- `scripts/run_episode.py`: placeholder for running one season.
-- `data/`: generated datasets, excluded from Git for CSV/JSONL files.
-- `tests/`: reserved for future checks.
+A future agent runtime should give the LLM explicit tools, such as `evaluate_irrigation_candidates` and `apply_irrigation`. The model should decide whether to request candidate evaluations, inspect returned simulated yields, choose an amount, and replan after the next observation. This tool-using loop is not implemented yet; preference fine-tuning alone creates a learned decision policy and does not establish agentic behavior.
 
-## Setup
+## Defensible evaluation
 
-The current `requirements.txt` lists only the original scaffold dependencies (`numpy`, `pyyaml`). It does not yet install AquaCrop-OSPy. A tested simulator version and dependency setup will be added during integration. There is no runnable simulation command yet.
+Compare at least MAD, a fixed AquaCrop optimizer/planner, and the LLM system on identical held-out weather years, crop/soil assumptions, initial water, and seasonal water budgets. Report final dry yield, irrigation use, constraint violations, AquaCrop calls, LLM inference cost/latency, and total cost per simulated season (and per hectare if costs can be grounded). Use a separate validation split for MAD/planner/model tuning. Compare the LLM's tool-using runtime with the same tools orchestrated by a fixed workflow; that isolates whether adaptive tool use earns its extra cost. Do not claim superiority from the single-year demonstration.
 
-## References
+## Files
+
+- `irrigation_sim/aquacrop_env.py`: AquaCrop adapter, daily observations/actions, root-zone water accounting, and seasonal water-budget enforcement.
+- `irrigation_sim/planner.py`: MAD baseline and matched counterfactual rollout teacher.
+- `scripts/generate_historical.py`: historical weather download and dataset orchestration.
+- `scripts/generate_preferences.py`: counterfactual action scoring and DPO record export.
+- `scripts/run_aquacrop.py`: standalone MAD reference run.
+- `requirements-aquacrop.txt`: pinned AquaCrop-OSPy version.
+- `irrigation_sim/soil.py`, `crop.py`, `weather.py`, `env.py`, and `scripts/run_episode.py`: legacy synthetic learning prototype; they are not used by the AquaCrop preference pipeline.
+
+## Data and model references
 
 - [FAO AquaCrop](https://www.fao.org/aquacrop)
-- [AquaCrop-OSPy source and documentation](https://github.com/aquacropos/aquacrop)
-- [Upstream output definitions](https://github.com/aquacropos/aquacrop/blob/master/aquacrop/entities/output.py)
+- [AquaCrop-OSPy](https://github.com/aquacropos/aquacrop)
+- [AquaCrop-OSPy optimization examples](https://aquacropos.github.io/aquacrop/notebooks/AquaCrop_OSPy_Notebook_3/)
+- [FAO explanation of crop water depletion and MAD/RAW](https://www.fao.org/4/X0490E/x0490e0e.htm)
+- [Open-Meteo historical weather documentation](https://open-meteo.com/en/docs/historical-weather-api)

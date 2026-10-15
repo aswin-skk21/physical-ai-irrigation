@@ -1,56 +1,39 @@
-"""
-Soil water bucket model.
-
-Single-reservoir ("bucket") model of root-zone soil water, expressed as a
-depth in mm so it's directly comparable to rainfall/irrigation/ET.
-
-Water balance (fill in as derived in the lesson):
-    S[t+1] = S[t] + P[t] + I[t] - ET[t] - D[t]
-
-Where:
-    S  - soil water storage (mm)
-    P  - precipitation (mm)
-    I  - irrigation applied (mm)
-    ET - actual evapotranspiration (mm), capped by water availability
-    D  - drainage (mm), water beyond bucket capacity
-
-TODO (Step 2): implement SoilBucket below.
-"""
+"""Single-reservoir root-zone soil-water balance, in millimeters."""
 
 from dataclasses import dataclass
 
 
 @dataclass
 class SoilBucket:
-    s_max: float   # bucket capacity, mm
-    s: float       # current soil water storage, mm
+    capacity_mm: float
+    storage_mm: float
+    stress_threshold_fraction: float = 0.5
 
-    def compute_drainage(self, s_before_cap: float) -> float:
-        """
-        Given storage after adding inflows (before capping), return the
-        drainage (mm) that overflows the bucket, and cap storage at s_max.
+    # Convert current soil storage into a water-stress multiplier from 0 to 1.
+    def stress_coefficient(self) -> float:
+        """Return a simple 0..1 water-stress multiplier for crop ET."""
+        threshold = self.capacity_mm * self.stress_threshold_fraction
+        if threshold <= 0:
+            return 1.0
+        return min(1.0, max(0.0, self.storage_mm / threshold))
 
-        TODO: implement the overflow logic discussed in the lesson.
-        """
-        raise NotImplementedError
+    # Update soil storage for a day and return ET, drainage, and stress flows.
+    def step(self, rain_mm: float, irrigation_mm: float, et0_mm: float, kc: float) -> dict:
+        """Apply today's inflows, overflow drainage, then actual ET."""
+        if min(rain_mm, irrigation_mm, et0_mm) < 0:
+            raise ValueError("Rain, irrigation, and ET0 must be non-negative")
+        before_et = self.storage_mm + rain_mm + irrigation_mm
+        drainage = max(0.0, before_et - self.capacity_mm)
+        self.storage_mm = min(self.capacity_mm, before_et)
 
-    def compute_actual_et(self, et0: float, kc: float) -> float:
-        """
-        Compute actual ET given reference ET (et0), crop coefficient (kc),
-        and the current soil water stress level.
-
-        TODO (Step 3 dependency): needs a stress coefficient K_s(S) that
-        scales down ET as soil water approaches the wilting point.
-        """
-        raise NotImplementedError
-
-    def step(self, rain: float, irrigation: float, et0: float, kc: float) -> dict:
-        """
-        Advance the bucket by one day. Returns a dict of the day's flows
-        (useful for logging: {"et": ..., "drainage": ..., "storage": ...}).
-
-        TODO: wire together compute_actual_et + compute_drainage + the
-        mass balance update, in the order you reasoned through in the
-        lesson (does order matter?).
-        """
-        raise NotImplementedError
+        ks = self.stress_coefficient()
+        potential_et = et0_mm * kc
+        actual_et = min(self.storage_mm, potential_et * ks)
+        self.storage_mm -= actual_et
+        return {
+            "et_mm": actual_et,
+            "potential_et_mm": potential_et,
+            "stress_coefficient": ks,
+            "drainage_mm": drainage,
+            "storage_mm": self.storage_mm,
+        }
